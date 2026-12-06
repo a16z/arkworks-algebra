@@ -218,3 +218,13 @@ fn test_fq12_mul_by_034() {
         assert_eq!(a, b);
     }
 }
+
+#[test]
+fn fr_small_scalar_and_wide_reduction() {
+    fields::montgomery::differential::<crate::FrConfig, 4, 2, 3, 5, 6, 8, 10>();
+}
+
+#[test]
+fn fq_small_scalar_and_wide_reduction() {
+    fields::montgomery::differential::<crate::FqConfig, 4, 2, 3, 5, 6, 8, 10>();
+}

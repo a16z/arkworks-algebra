@@ -1807,3 +1807,26 @@ fn test_fq12_mul_by_014() {
         assert_eq!(a, b);
     }
 }
+
+#[test]
+fn fr_small_scalar_and_wide_reduction() {
+    fields::montgomery::differential::<crate::FrConfig, 4, 1, 3, 5, 6, 8, 10>();
+}
+
+// The Fq differential test is in ark-test-curves: `MontConfig::from_u64`
+// builds a 2^14-entry table, and for 6 limbs that needs a crate-level
+// `#![allow(long_running_const_eval)]`.
+
+#[test]
+fn fq_barrett_remainder_above_4p() {
+    let a = Fq::new_unchecked(BigInt([
+        0x472418b0b905ca8b,
+        0xaa5bee2466c61f0d,
+        0x4f8fba5f89239f18,
+        0x2380589adf3ccbd9,
+        0xf53300c338273ab9,
+        0x19f8b3670dd463ef,
+    ]));
+    let b = 0xd6666f9f53ac2ab9u64;
+    assert_eq!(a.mul_u64::<7>(b), a * Fq::from(b));
+}

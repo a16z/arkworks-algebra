@@ -283,9 +283,9 @@ pub trait MontConfig<const N: usize>: 'static + Sync + Send + Sized {
             *a = res;
 
             if Self::MODULUS_HAS_SPARE_BIT {
-                a.subtract_modulus_with_carry(carry);
-            } else {
                 a.subtract_modulus();
+            } else {
+                a.subtract_modulus_with_carry(carry);
             }
         }
     }
@@ -479,7 +479,7 @@ pub trait MontConfig<const N: usize>: 'static + Sync + Send + Sized {
     }
 
     /// Construct from a smaller-width BigInt<M> by zero-extending into N limbs.
-    /// Returns None if the resulting N-limb value is >= modulus.
+    /// Panics if the resulting N-limb value is >= modulus.
     #[inline]
     fn from_bigint_mixed<const M: usize>(r: BigInt<M>) -> Fp<MontBackend<Self, N>, N> {
         debug_assert!(M <= N, "from_bigint_mixed requires M <= N");
@@ -488,7 +488,7 @@ pub trait MontConfig<const N: usize>: 'static + Sync + Send + Sized {
     }
 
     /// Construct from a signed big integer with M 64-bit limbs (sign-magnitude).
-    /// Returns None if |x| >= modulus.
+    /// Panics if |x| >= modulus.
     #[inline]
     fn from_signed_bigint<const M: usize>(
         x: crate::biginteger::SignedBigInt<M>,
@@ -506,7 +506,7 @@ pub trait MontConfig<const N: usize>: 'static + Sync + Send + Sized {
 
     /// Construct from a signed big integer with high 32-bit tail and K low 64-bit limbs.
     /// KPLUS1 must be K+1; the magnitude packs as [lo[0..K], hi32 as u64].
-    /// Returns None if |x| >= modulus.
+    /// Panics if |x| >= modulus.
     #[inline]
     fn from_signed_bigint_hi32<const K: usize, const KPLUS1: usize>(
         x: crate::biginteger::SignedBigIntHi32<K>,
@@ -872,8 +872,49 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
     #[doc(hidden)]
     pub const INV: u64 = T::INV;
 
-    /// Construct a new field element from its underlying
-    /// [`struct@BigInt`] data type.
+    // Let B = 2^64, D = 2^bit_length(p), and delta = DB - BARRETT_MU * 2p.
+    // The Barrett remainder is below 4p when D + delta <= 2p.
+    const BARRETT_REMAINDER_LT_4P: bool = {
+        let s = T::MODULUS_NUM_SPARE_BITS;
+        let d_over_2 = BigInt::<N>::pow_2(63 - s);
+        let db_over_2 = crate::const_helpers::RBuffer::<N>([0; N], 1 << (63 - s));
+        let delta_over_2 = const_modulo!(db_over_2, &T::MODULUS);
+        let (margin, _) = T::MODULUS.const_sub_with_borrow(&d_over_2);
+        margin.const_geq(&delta_over_2)
+    };
+
+    // Entry t is p - (t * DB mod p), so subtracting it adds t * DB modulo p.
+    // `barrett_fold` uses it to bring an input below DB before one Barrett step.
+    const BARRETT_FOLD: [BigInt<N>; BARRETT_FOLD_LEN] = {
+        // DB mod p = (R mod p) * 2^(64 - s) mod p, where R = 2^(64N).
+        let mut db = T::R;
+        let mut i = 0;
+        while i < 64 - T::MODULUS_NUM_SPARE_BITS {
+            let (doubled, carry) = db.const_mul2_with_carry();
+            db = if carry || doubled.const_geq(&T::MODULUS) {
+                doubled.const_sub_with_borrow(&T::MODULUS).0
+            } else {
+                doubled
+            };
+            i += 1;
+        }
+        let mut table = [BigInt::<N>([0; N]); BARRETT_FOLD_LEN];
+        let mut multiple = BigInt::<N>([0; N]);
+        let mut t = 0;
+        while t < BARRETT_FOLD_LEN {
+            table[t] = T::MODULUS.const_sub_with_borrow(&multiple).0;
+            let (sum, carry) = multiple.const_add_with_carry(&db);
+            multiple = if carry || sum.const_geq(&T::MODULUS) {
+                sum.const_sub_with_borrow(&T::MODULUS).0
+            } else {
+                sum
+            };
+            t += 1;
+        }
+        table
+    };
+
+    /// Convert any N-limb integer to a field element in Montgomery form.
     #[inline]
     pub const fn new(element: BigInt<N>) -> Self {
         let mut r = Self(element, PhantomData);
@@ -889,48 +930,27 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
     /// [`struct@BigInt`] data type.
     ///
     /// Unlike [`Self::new`], this method does not perform Montgomery reduction.
-    /// Thus, this method should be used only when constructing
-    /// an element from an integer that has already been put in
-    /// Montgomery form.
+    /// The input must be a canonical Montgomery residue (less than p).
     #[inline]
     pub const fn new_unchecked(element: BigInt<N>) -> Self {
         Self(element, PhantomData)
     }
 
-    /// Barrett reduce an `L`-limb BigInt to a field element (compute a mod p), generic over `L`.
-    /// Implementation folds from high to low using the existing N+1 Barrett kernel.
-    /// Precondition: L >= N. For performance, prefer small L close to N..N+3 when possible.
+    /// Reduce any `L`-limb integer modulo p and use the residue as Montgomery limbs.
+    /// Requires L >= N and NPLUS1 = N + 1.
     #[inline(always)]
     pub fn from_barrett_reduce<const L: usize, const NPLUS1: usize>(unreduced: BigInt<L>) -> Self {
         debug_assert!(NPLUS1 == N + 1);
         debug_assert!(L >= N);
 
-        // Start with acc = 0 (N-limb)
-        let mut acc = BigInt::<N>::zero();
-        // Fold each input limb from high to low: acc' = reduce( limb || acc ) via N+1 kernel
-        // Note: When L == 1, this reduces one N+1 formed by (low_limb, zeros)
-        let mut i = L;
-        while i > 0 {
-            i -= 1;
-            let c2 = nplus1_pair_low_to_bigint::<N, NPLUS1>((unreduced.0[i], acc.0));
-            acc = barrett_reduce_nplus1_to_n::<T, N, NPLUS1>(c2);
-        }
-        Self::new_unchecked(acc)
+        Self::new_unchecked(barrett_reduce_limbs::<T, N, NPLUS1>(&unreduced.0))
     }
 
     /// Montgomery reduction for arbitrary input width L >= 2N.
     ///
-    /// Runs exactly N Montgomery steps (i = 0..N-1) over the L-limb buffer to compute
-    /// t' = (unreduced + q * MODULUS) / R, where R = b^N. The remaining (L - N) limbs
-    /// store t' in base-b. For L > 2N, we first fold the entire tail (indices N..L) down
-    /// to an N-limb accumulator using the N+1 Barrett reducer (interpreting the tail as a
-    /// base-b number), place that as the high N limbs to form a 2N-limb buffer, and then
-    /// perform the standard N-step Montgomery reduction on that 2N-limb buffer.
-    ///
-    /// Preconditions:
-    /// - L >= 2N (buffer must be large enough to perform N steps safely)
-    ///
-    /// Computes: unreduced * R^{-1} mod MODULUS.
+    /// Reduces the high limbs modulo p as needed, then uses N Montgomery steps.
+    /// The output's Montgomery limbs are `unreduced * R^{-1} mod p`, where
+    /// `R = 2^(64*N)`. Requires L >= 2N and NPLUS1 = N + 1.
     #[inline(always)]
     pub fn from_montgomery_reduce<const L: usize, const NPLUS1: usize>(
         unreduced: BigInt<L>,
@@ -942,42 +962,14 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
 
         // If L > 2N, first fold the extra high limbs down.
         if L > 2 * N {
-            // Fold the tail (indices N..L) into an N-limb accumulator via Barrett.
-            let mut acc = BigInt::<N>::zero();
-            let mut i = L;
-            while i > N {
-                i -= 1;
-                let c2 = nplus1_pair_low_to_bigint::<N, NPLUS1>((limbs.0[i], acc.0));
-                acc = barrett_reduce_nplus1_to_n::<T, N, NPLUS1>(c2);
-            }
-
-            // Recompose buffer: [low_N | acc | zeros...]
-            limbs.0[N..(N + N)].copy_from_slice(&acc.0);
-            let mut j = 2 * N;
-            while j < L {
-                limbs.0[j] = 0;
-                j += 1;
-            }
+            let high = barrett_reduce_limbs::<T, N, NPLUS1>(&limbs.0[N..]);
+            limbs.0[N..2 * N].copy_from_slice(&high.0);
         }
-
-        // Phase 2: run exactly N Montgomery steps on the 2N-limb buffer.
-        let carry = Self::montgomery_reduce_in_place::<L>(&mut limbs);
-
-        // Extract result and finalize.
-        let mut result_limbs = [0u64; N];
-        result_limbs.copy_from_slice(&limbs.0[N..(N + N)]);
-        let mut result = Self::new_unchecked(BigInt::<N>(result_limbs));
-        if T::MODULUS_HAS_SPARE_BIT {
-            result.subtract_modulus();
-        } else {
-            result.subtract_modulus_with_carry(carry != 0);
-        }
-        result
+        Self::montgomery_reduce_wide(limbs)
     }
 
-    /// Construct a new field element from a BigInt<NPLUS1>
-    /// which is in montgomery form and just needs to be reduced
-    /// via a barrett reduction.
+    /// Reduce any N+1-limb integer modulo p and use the residue as Montgomery limbs.
+    /// Requires NPLUS1 = N + 1.
     #[inline(always)]
     pub fn from_unchecked_nplus1<const NPLUS1: usize>(element: BigInt<{ NPLUS1 }>) -> Self {
         debug_assert!(NPLUS1 == N + 1);
@@ -985,24 +977,21 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         Self::new_unchecked(r)
     }
 
-    /// Construct a new field element from a BigInt<NPLUS2>
-    /// which is in montgomery form and just needs to be reduced
-    /// via a barrett reduction.
+    /// Reduce any N+2-limb integer modulo p and use the residue as Montgomery limbs.
+    /// Requires NPLUS1 = N + 1 and NPLUS2 = N + 2.
     #[inline]
     pub fn from_unchecked_nplus2<const NPLUS1: usize, const NPLUS2: usize>(
         element: BigInt<NPLUS2>,
     ) -> Self {
         debug_assert!(NPLUS1 == N + 1);
         debug_assert!(NPLUS2 == N + 2);
-        let c1 = BigInt::<NPLUS1>(element.0[1..NPLUS2].try_into().unwrap()); // c1 has N+1 limbs
-        let r1 = barrett_reduce_nplus1_to_n::<T, N, NPLUS1>(c1); // r1 = c1 mod p ([u64; N])
-                                                                 // Round 2: Reduce c2 = c_lo[0] + r1 * r.
-        let c2 = nplus1_pair_low_to_bigint::<N, NPLUS1>((element.0[0], r1.0)); // c2 has N+1 limbs
-        let r2 = barrett_reduce_nplus1_to_n::<T, N, NPLUS1>(c2); // r2 = c2 mod p = c mod p ([u64; N])
-        Self::new_unchecked(r2)
+        let high = BigInt::<NPLUS1>(element.0[1..].try_into().unwrap());
+        let r = barrett_reduce_nplus1_to_n::<T, N, NPLUS1>(high);
+        let low = nplus1_pair_low_to_bigint((element.0[0], r.0));
+        Self::new_unchecked(barrett_reduce_bounded::<T, N, NPLUS1>(low))
     }
 
-    /// Construct from a smaller-width BigInt<M> by zero-extending into N limbs.
+    /// Construct from a BigInt<M> with M <= N by zero-extending into N limbs.
     /// Panics if the resulting value is >= modulus.
     #[inline]
     pub fn from_bigint_mixed<const M: usize>(r: BigInt<M>) -> Self {
@@ -1010,14 +999,14 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
     }
 
     /// Construct from a signed big integer (sign-magnitude with M limbs).
-    /// Panics if |x| >= modulus.
+    /// Requires M <= N. Panics if |x| >= modulus.
     #[inline]
     pub fn from_signed_bigint<const M: usize>(x: crate::biginteger::SignedBigInt<M>) -> Self {
         T::from_signed_bigint::<M>(x)
     }
 
     /// Construct from a signed big integer with high 32-bit tail and K low 64-bit limbs.
-    /// KPLUS1 must be K+1. Panics if |x| >= modulus.
+    /// Requires KPLUS1 = K + 1 <= N. Panics if |x| >= modulus.
     #[inline]
     pub fn from_signed_bigint_hi32<const K: usize, const KPLUS1: usize>(
         x: crate::biginteger::SignedBigIntHi32<K>,
@@ -1101,14 +1090,21 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         }
     }
 
-    /// Multiply by a sparse RHS with exactly 2 non-zero high limbs at positions N-2 and N-1.
-    /// Zero overhead when caller already has limbs separated.
-    ///
-    /// - `limb_lo`: The limb at position N-2 (lower of the two high limbs)
-    /// - `limb_hi`: The limb at position N-1 (highest limb)
+    /// Multiply by a sparse Montgomery RHS with arbitrary limbs at positions
+    /// N-2 and N-1 and zero lower limbs. For N = 1 only `limb_hi` is used.
     #[inline(always)]
     pub const fn mul_by_hi_2limbs(self, limb_lo: u64, limb_hi: u64) -> Self {
         let mut r = [0u64; N];
+        // The loop below is the no-carry CIOS from `mul_assign`. Its top-limb
+        // bound needs only self < p, so the right-hand side may be any value
+        // below R. Other moduli use the general multiplication.
+        if !T::CAN_USE_NO_CARRY_MUL_OPT {
+            if N >= 2 {
+                r[N - 2] = limb_lo;
+            }
+            r[N - 1] = limb_hi;
+            return self.mul(&Self::new_unchecked(BigInt(r)));
+        }
         // i = N-2: process limb_lo
         if N >= 2 {
             let mut carry1;
@@ -1152,21 +1148,26 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         self.mul_by_hi_2limbs(big_int_repre[2], big_int_repre[3])
     }
 
-    /// Montgomery reduction for 2N-limb inputs (standard Montgomery reduction)
-    /// Takes a 2N-limb BigInt that represents a product in "unreduced" form
-    /// and reduces it to N limbs in Montgomery form.
-    /// Keep this for now for backwards compatibility.
+    /// Montgomery reduction for any 2N-limb input.
+    /// The output's Montgomery limbs are `input * R^{-1} mod p`.
     #[inline(always)]
     pub fn montgomery_reduce_2n<const TWON: usize>(input: BigInt<TWON>) -> Self {
         debug_assert!(TWON == 2 * N, "montgomery_reduce_2n requires TWON == 2N");
-        let mut limbs = input;
-        let carry = Self::montgomery_reduce_in_place::<TWON>(&mut limbs);
+        Self::montgomery_reduce_wide(input)
+    }
 
-        // Extract the upper N limbs after exactly N REDC steps
-        let mut result_limbs = [0u64; N];
-        result_limbs.copy_from_slice(&limbs.0[N..]);
+    #[inline(always)]
+    fn montgomery_reduce_wide<const L: usize>(mut limbs: BigInt<L>) -> Self {
+        let high = BigInt::<N>(limbs.0[N..2 * N].try_into().unwrap());
+        if L == 2 * N && high >= T::MODULUS {
+            // REDC's single final subtraction requires input < pR. Replacing
+            // high by high mod p preserves the input modulo p.
+            let reduced_high = Self::new(high).into_bigint();
+            limbs.0[N..2 * N].copy_from_slice(&reduced_high.0);
+        }
 
-        let mut result = Self::new_unchecked(BigInt::<N>(result_limbs));
+        let carry = Self::montgomery_reduce_in_place(&mut limbs);
+        let mut result = Self::new_unchecked(BigInt(limbs.0[N..2 * N].try_into().unwrap()));
         if T::MODULUS_HAS_SPARE_BIT {
             result.subtract_modulus();
         } else {
@@ -1175,10 +1176,10 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         result
     }
 
-    /// Perform exactly N Montgomery reduction steps over the leading 2N limbs of `limbs`,
-    /// using the canonical REDC subroutine from `mul_without_cond_subtract`.
-    /// Treats `limbs` as `[lo[0..N), hi[0..N), extra...]` and updates only the high half.
-    /// Returns the final carry-out (0 or 1) from the top of the reduction.
+    /// Perform N Montgomery steps on the least significant 2N limbs, with L >= 2N.
+    /// The high half and returned carry together represent the exact quotient
+    /// `(input + q * p) / R`, with `0 <= q < R` chosen to cancel the low half.
+    /// The low half is scratch space and limbs beyond the first 2N are untouched.
     #[inline(always)]
     #[unroll_for_loops(12)]
     pub fn montgomery_reduce_in_place<const L: usize>(limbs: &mut BigInt<L>) -> u64 {
@@ -1188,7 +1189,6 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         let (lo, rest) = limbs.0.split_at_mut(N);
         let hi = &mut rest[..N];
 
-        // Montgomery reduction (canonical form)
         let mut carry2 = 0u64;
         for i in 0..N {
             let tmp = lo[i].wrapping_mul(T::INV);
@@ -1209,11 +1209,12 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         carry2
     }
 
+    /// Multiply by any u64 with NPLUS1 = N + 1.
     #[inline(always)]
     pub fn mul_u64<const NPLUS1: usize>(self, other: u64) -> Self {
         debug_assert!(NPLUS1 == N + 1);
         let c: BigInt<NPLUS1> = BigInt::mul_u64_w_carry(&self.0, other); // multiply
-        Self::from_unchecked_nplus1(c) // reduce and return the result
+        Self::new_unchecked(barrett_reduce_bounded::<T, N, NPLUS1>(c))
     }
 
     /// Multiply by an i64. Invokes `mul_u64` if the input is positive,
@@ -1223,7 +1224,11 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         debug_assert!(NPLUS1 == N + 1);
         let abs: u64 = other.unsigned_abs();
         let res = self.mul_u64::<NPLUS1>(abs);
-        if other < 0 { -res } else { res }
+        if other < 0 {
+            -res
+        } else {
+            res
+        }
     }
 
     /// Multiply by an i128.
@@ -1237,12 +1242,16 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         } else {
             self.mul_u128_aux::<NPLUS1, NPLUS2>(abs)
         };
-        if other < 0 { -res } else { res }
+        if other < 0 {
+            -res
+        } else {
+            res
+        }
     }
 
     /// Multiply by a u128.
     /// Uses optimized mul_u64 if the input fits within u64,
-    /// otherwise falls back to standard multiplication.
+    /// otherwise uses two Barrett reductions.
     #[inline(always)]
     pub fn mul_u128<const NPLUS1: usize, const NPLUS2: usize>(self, other: u128) -> Self {
         if other >> 64 == 0 {
@@ -1252,12 +1261,15 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
         }
     }
 
-    /// Fallback option for mul_u128: if the input does not fit within u64,
-    /// we perform a more expensive procedure with 2 rounds of Barrett reduction.
+    /// Multiply by any u128 using two Barrett steps, including inputs that fit in u64.
     #[inline(always)]
     pub fn mul_u128_aux<const NPLUS1: usize, const NPLUS2: usize>(self, other: u128) -> Self {
-        let c = BigInt::mul_u128_w_carry::<NPLUS1, NPLUS2>(&self.0, other); // mul
-        Self::from_unchecked_nplus2::<NPLUS1, NPLUS2>(c) // Reduce and return the result
+        let c = BigInt::mul_u128_w_carry::<NPLUS1, NPLUS2>(&self.0, other);
+        // c < p * 2^128, so both Barrett steps have input below p * 2^64.
+        let high = BigInt::<NPLUS1>(c.0[1..].try_into().unwrap());
+        let r = barrett_reduce_bounded::<T, N, NPLUS1>(high);
+        let low = nplus1_pair_low_to_bigint((c.0[0], r.0));
+        Self::new_unchecked(barrett_reduce_bounded::<T, N, NPLUS1>(low))
     }
 
     const fn const_is_valid(&self) -> bool {
@@ -1295,7 +1307,11 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
     /// This avoids creating temporary BigInt<NPLUS1> objects.
     #[inline(always)]
     #[unroll_for_loops(8)]
-    fn mul_u64_accumulate<const NPLUS1: usize>(acc: &mut BigInt<NPLUS1>, a: &BigInt<N>, b: u64) {
+    fn mul_u64_accumulate<const NPLUS1: usize>(
+        acc: &mut BigInt<NPLUS1>,
+        a: &BigInt<N>,
+        b: u64,
+    ) -> u64 {
         debug_assert!(NPLUS1 == N + 1);
         use crate::biginteger::arithmetic as fa;
 
@@ -1304,74 +1320,68 @@ impl<T: MontConfig<N>, const N: usize> Fp<MontBackend<T, N>, N> {
             acc.0[i] = fa::mac_with_carry(acc.0[i], a.0[i], b, &mut carry);
         }
 
-        // Add final carry to the high limb
-        let final_carry = fa::adc(&mut acc.0[N], carry, 0);
-        debug_assert!(final_carry == 0, "overflow in mul_u64_accumulate");
+        fa::adc(&mut acc.0[N], carry, 0)
+    }
+
+    #[inline(always)]
+    fn accumulate_linear_combination<const NPLUS1: usize>(
+        pairs: &[(Self, u64)],
+    ) -> (BigInt<NPLUS1>, u64) {
+        let mut left = BigInt::zero();
+        let mut right = BigInt::zero();
+        let mut left_hi = 0;
+        let mut right_hi = 0;
+        let mut chunks = pairs.chunks_exact(2);
+        // Each term is below p * 2^64. The `_hi` counters collect carries out
+        // of the top limb, so for fewer than 2^64 terms the sum is
+        // acc + hi * 2^(64(N+1)). Two accumulators halve the carry chain.
+        for pair in &mut chunks {
+            left_hi += Self::mul_u64_accumulate(&mut left, &pair[0].0 .0, pair[0].1);
+            right_hi += Self::mul_u64_accumulate(&mut right, &pair[1].0 .0, pair[1].1);
+        }
+        if let [(a, b)] = chunks.remainder() {
+            left_hi += Self::mul_u64_accumulate(&mut left, &a.0, *b);
+        }
+        let carry = left.add_with_carry(&right);
+        (left, left_hi + right_hi + u64::from(carry))
+    }
+
+    /// Reduce `acc + hi * 2^(64(N+1))`. The sum of k terms below p * 2^64 is
+    /// below k * p * 2^64, which meets `barrett_reduce_wide`'s bound for
+    /// every k <= 2^64.
+    #[inline(always)]
+    fn reduce_linear_combination<const NPLUS1: usize>(acc: BigInt<NPLUS1>, hi: u64) -> Self {
+        Self::new_unchecked(barrett_reduce_wide::<T, N, NPLUS1>(acc, hi))
     }
 
     /// Compute a linear combination of field elements with u64 coefficients.
-    /// Performs unreduced accumulation in BigInt<NPLUS1>, then one final reduction.
-    /// This is more efficient than individual multiplications and additions.
+    /// Accumulates the exact sum before reducing it. An empty slice gives zero.
     #[inline(always)]
     pub fn linear_combination_u64<const NPLUS1: usize>(pairs: &[(Self, u64)]) -> Self {
         debug_assert!(NPLUS1 == N + 1);
-        debug_assert!(
-            !pairs.is_empty(),
-            "linear_combination_u64 requires at least one pair"
-        );
-
-        // Start with first term
-        let mut acc = pairs[0].0 .0.mul_u64_w_carry::<NPLUS1>(pairs[0].1);
-
-        // Accumulate remaining terms using multiply-accumulate to avoid temporaries
-        for (a, b) in &pairs[1..] {
-            Self::mul_u64_accumulate::<NPLUS1>(&mut acc, &a.0, *b);
-        }
-
-        Self::from_unchecked_nplus1::<NPLUS1>(acc)
+        let (acc, hi) = Self::accumulate_linear_combination(pairs);
+        Self::reduce_linear_combination::<NPLUS1>(acc, hi)
     }
 
     /// Compute a linear combination with separate positive and negative terms.
-    /// Each term is multiplied by a u64 coefficient, then positive and negative
-    /// sums are computed separately and subtracted. One final reduction is performed.
+    /// Each coefficient is a u64 magnitude. Either slice can be empty.
     #[inline(always)]
     pub fn linear_combination_i64<const NPLUS1: usize>(
         pos: &[(Self, u64)],
         neg: &[(Self, u64)],
     ) -> Self {
         debug_assert!(NPLUS1 == N + 1);
-        debug_assert!(
-            !pos.is_empty(),
-            "linear_combination_i64 requires at least one positive term"
-        );
-        debug_assert!(
-            !neg.is_empty(),
-            "linear_combination_i64 requires at least one negative term"
-        );
+        let (mut pos_lc, pos_hi) = Self::accumulate_linear_combination::<NPLUS1>(pos);
+        let (mut neg_lc, neg_hi) = Self::accumulate_linear_combination::<NPLUS1>(neg);
 
-        // Compute unreduced positive sum
-        let mut pos_lc = pos[0].0 .0.mul_u64_w_carry::<NPLUS1>(pos[0].1);
-        for (a, b) in &pos[1..] {
-            Self::mul_u64_accumulate::<NPLUS1>(&mut pos_lc, &a.0, *b);
-        }
-
-        // Compute unreduced negative sum
-        let mut neg_lc = neg[0].0 .0.mul_u64_w_carry::<NPLUS1>(neg[0].1);
-        for (a, b) in &neg[1..] {
-            Self::mul_u64_accumulate::<NPLUS1>(&mut neg_lc, &a.0, *b);
-        }
-
-        // Subtract and reduce once
-        match pos_lc.cmp(&neg_lc) {
+        match (pos_hi, pos_lc).cmp(&(neg_hi, neg_lc)) {
             core::cmp::Ordering::Greater => {
                 let borrow = pos_lc.sub_with_borrow(&neg_lc);
-                debug_assert!(!borrow, "borrow in linear_combination_i64");
-                Self::from_unchecked_nplus1::<NPLUS1>(pos_lc)
+                Self::reduce_linear_combination(pos_lc, pos_hi - neg_hi - u64::from(borrow))
             },
             core::cmp::Ordering::Less => {
                 let borrow = neg_lc.sub_with_borrow(&pos_lc);
-                debug_assert!(!borrow, "borrow in linear_combination_i64");
-                -Self::from_unchecked_nplus1::<NPLUS1>(neg_lc)
+                -Self::reduce_linear_combination(neg_lc, neg_hi - pos_hi - u64::from(borrow))
             },
             core::cmp::Ordering::Equal => Self::zero(),
         }
@@ -1400,149 +1410,53 @@ fn nplus1_pair_low_to_bigint<const N: usize, const NPLUS1: usize>(
     BigInt::<NPLUS1>(limbs)
 }
 
-/// Conditional subtraction logic for Barrett reduction, trading an extra comparison for a conditional subtraction.
-/// Includes optimizations based on MODULUS_NUM_SPARE_BITS.
-/// Takes an N+1 limb intermediate result `r_tmp` and returns the N-limb final result.
+/// Reduce a nonnegative Barrett remainder below 6p.
 #[unroll_for_loops(4)]
 #[inline(always)]
 fn barrett_cond_subtract<T: MontConfig<N>, const N: usize, const NPLUS1: usize>(
     r_tmp: BigInt<NPLUS1>,
 ) -> BigInt<N> {
-    debug_assert!(NPLUS1 == N + 1);
-    // Compare with 2p
-    let compare_2p = if T::MODULUS_NUM_SPARE_BITS == 0 {
-        // S = 0: Must use N+1 compare
-        r_tmp.cmp(&nplus1_pair_high_to_bigint::<N, NPLUS1>(
-            T::MODULUS_TIMES_2_NPLUS1,
-        ))
+    let mut low = BigInt::<N>(r_tmp.0[..N].try_into().unwrap());
+    let mut hi = r_tmp.0[N];
+    let (p2, hi2) = T::MODULUS_TIMES_2_NPLUS1;
+    let (p3, hi3) = T::MODULUS_TIMES_3_NPLUS1;
+    let (p2, p3) = (BigInt(p2), BigInt(p3));
+
+    if !Fp::<MontBackend<T, N>, N>::BARRETT_REMAINDER_LT_4P {
+        let (p4, carry) = p2.const_mul2_with_carry();
+        let hi4 = 2 * hi2 + u64::from(carry);
+        if (hi, low) >= (hi4, p4) {
+            // This leaves a remainder in [2p, 4p).
+            let (difference, borrow) = low.const_sub_with_borrow(&p2);
+            low = difference;
+            hi -= hi2 + u64::from(borrow);
+        }
+    }
+
+    // With two spare bits, r < 4p fits in N limbs. With one spare bit,
+    // 2p fits but r and 3p may still have a nonzero high limb.
+    debug_assert!(T::MODULUS_NUM_SPARE_BITS < 2 || hi == 0);
+    let at_least_2p = if T::MODULUS_NUM_SPARE_BITS >= 2 {
+        low >= p2
     } else {
-        // S >= 1: 2p fits N limbs (mostly). Compare N limbs.
-        // We assume r_tmp's high limb is 0 here if S >= 1.
-        debug_assert!(
-            r_tmp.0[N] == 0,
-            "High limb expected to be 0 if S >= 1 before 2p comparison"
-        );
-        let p2_n = BigInt::<N>(T::MODULUS_TIMES_2_NPLUS1.0);
-        BigInt::<N>(r_tmp.0[0..N].try_into().unwrap()).cmp(&p2_n) // Compare N limbs
+        (hi, low) >= (hi2, p2)
     };
-
-    if compare_2p != core::cmp::Ordering::Less {
-        // r_tmp >= 2p
-        // Compare with 3p
-        let compare_3p = if T::MODULUS_NUM_SPARE_BITS < 2 {
-            // S < 2 (S=0 or S=1): Need N+1 compare
-            r_tmp.cmp(&nplus1_pair_high_to_bigint::<N, NPLUS1>(
-                T::MODULUS_TIMES_3_NPLUS1,
-            ))
+    if at_least_2p {
+        let at_least_3p = if T::MODULUS_NUM_SPARE_BITS >= 2 {
+            low >= p3
         } else {
-            // S >= 2: 3p fits N limbs. Compare N limbs.
-            debug_assert!(
-                r_tmp.0[N] == 0,
-                "High limb expected to be 0 if S >= 2 before 3p comparison"
-            );
-            let p3_n = BigInt::<N>(T::MODULUS_TIMES_3_NPLUS1.0);
-            BigInt::<N>(r_tmp.0[0..N].try_into().unwrap()).cmp(&p3_n) // Compare N limbs
+            (hi, low) >= (hi3, p3)
         };
-
-        if compare_3p != core::cmp::Ordering::Less {
-            // r_tmp >= 3p
-            // Subtract 3p
-            if T::MODULUS_NUM_SPARE_BITS >= 2 {
-                // S >= 2: 3p fits N limbs. Use N-limb sub.
-                debug_assert!(
-                    r_tmp.0[N] == 0,
-                    "High limb expected to be 0 if S >= 2 for 3p subtraction"
-                );
-                let p3_n = BigInt::<N>(T::MODULUS_TIMES_3_NPLUS1.0);
-                let r_n = BigInt::<N>(r_tmp.0[0..N].try_into().unwrap());
-                // Subtract 3p from r_n
-                // Use const_sub_with_borrow to avoid borrow checking issues
-                // This is safe because we know r_n >= 3p from the comparison above.
-                let (res_n, borrow_n) = r_n.const_sub_with_borrow(&p3_n);
-                debug_assert!(!borrow_n, "Borrow should not occur subtracting 3p (S>=2)");
-                return res_n; // Return the N-limb result directly
-            } else {
-                // S < 2: Use N+1 limb sub.
-                let p3_n1 = nplus1_pair_high_to_bigint::<N, NPLUS1>(T::MODULUS_TIMES_3_NPLUS1);
-                let (res_n1, borrow) = r_tmp.const_sub_with_borrow(&p3_n1);
-                debug_assert!(!borrow, "Borrow should not occur subtracting 3p (S<2)");
-                debug_assert!(
-                    res_n1.0[N] == 0,
-                    "High limb must be zero after subtracting 3p"
-                );
-                return BigInt::<N>(res_n1.0[0..N].try_into().unwrap());
-            }
+        // The selected difference is in [0, p), so its low N limbs are exact.
+        if at_least_3p {
+            low.const_sub_with_borrow(&p3).0
         } else {
-            // 2p <= r_tmp < 3p
-            // Subtract 2p
-            if T::MODULUS_NUM_SPARE_BITS >= 1 {
-                // S >= 1: 2p fits N limbs (mostly). Use N-limb sub.
-                debug_assert!(
-                    r_tmp.0[N] == 0,
-                    "High limb expected to be 0 if S >= 1 for 2p subtraction"
-                );
-                let p2_n = BigInt::<N>(T::MODULUS_TIMES_2_NPLUS1.0);
-                let r_n = BigInt::<N>(r_tmp.0[0..N].try_into().unwrap());
-                let (res_n, borrow_n) = r_n.const_sub_with_borrow(&p2_n);
-                debug_assert!(!borrow_n, "Borrow should not occur subtracting 2p (S>=1)");
-                return res_n; // Return the N-limb result directly
-            } else {
-                // S == 0: Use N+1 limb sub.
-                let p2_n1 = nplus1_pair_high_to_bigint::<N, NPLUS1>(T::MODULUS_TIMES_2_NPLUS1);
-                let (res_n1, borrow) = r_tmp.const_sub_with_borrow(&p2_n1);
-                debug_assert!(!borrow, "Borrow should not occur subtracting 2p (S=0)");
-                debug_assert!(
-                    res_n1.0[N] == 0,
-                    "High limb must be zero after subtracting 2p"
-                );
-                return BigInt::<N>(res_n1.0[0..N].try_into().unwrap());
-            }
+            low.const_sub_with_borrow(&p2).0
         }
+    } else if (T::MODULUS_NUM_SPARE_BITS == 0 && hi != 0) || low >= T::MODULUS {
+        low.const_sub_with_borrow(&T::MODULUS).0
     } else {
-        // r_tmp < 2p
-        // Compare with p
-        let compare_p = if T::MODULUS_NUM_SPARE_BITS >= 1 {
-            // S >= 1: Use N-limb compare.
-            // Assume r_tmp high limb is 0 because r_tmp < 2p and 2p fits N limbs (mostly) if S >= 1
-            debug_assert!(
-                r_tmp.0[N] == 0,
-                "High limb expected to be 0 if S >= 1 before p comparison"
-            );
-            let p_n = BigInt::<N>(T::MODULUS.0);
-            BigInt::<N>(r_tmp.0[0..N].try_into().unwrap()).cmp(&p_n) // Compare N limbs
-        } else {
-            // S == 0: Use N+1 limb compare.
-            r_tmp.cmp(&nplus1_pair_high_to_bigint::<N, NPLUS1>(T::MODULUS_NPLUS1))
-        };
-
-        if compare_p != core::cmp::Ordering::Less {
-            // p <= r_tmp < 2p
-            // Subtract p
-            if T::MODULUS_NUM_SPARE_BITS >= 1 {
-                // S >= 1: Use N-limb sub.
-                let p_n = BigInt::<N>(T::MODULUS.0);
-                let r_n = BigInt::<N>(r_tmp.0[0..N].try_into().unwrap());
-                let (res_n, borrow_n) = r_n.const_sub_with_borrow(&p_n);
-                debug_assert!(!borrow_n, "Borrow should not occur subtracting p (S>=1)");
-                return res_n; // Return the N-limb result directly
-            } else {
-                // S == 0: Use N+1 limb sub.
-                let p_n1 = nplus1_pair_high_to_bigint::<N, NPLUS1>(T::MODULUS_NPLUS1);
-                let (res_n1, borrow) = r_tmp.const_sub_with_borrow(&p_n1);
-                debug_assert!(!borrow, "Borrow should not occur subtracting p (S=0)");
-                debug_assert!(
-                    res_n1.0[N] == 0,
-                    "High limb must be zero after subtracting p"
-                );
-                return BigInt::<N>(res_n1.0[0..N].try_into().unwrap());
-            }
-        } else {
-            // r_tmp < p
-            // Subtract 0 (No-op)
-            // Result must already fit in N limbs. Assert high limb is 0.
-            debug_assert!(r_tmp.0[N] == 0, "High limb must be zero when r_tmp < p");
-            return BigInt::<N>(r_tmp.0[0..N].try_into().unwrap());
-        }
+        low
     }
 }
 
@@ -1580,16 +1494,124 @@ fn sub_bigint_plus_one_prime<const N: usize>(
     ((result_lo_n, result_hi), final_borrow_occurred)
 }
 
-/// Helper function to perform Barrett reduction from N+1 limbs to N limbs.
-/// Input `c` is represented as `(u64, [u64; N])` (to be compatible with outside invocations).
-/// Internally, it converts to `([u64; N], u64)` and operates in that format.
-/// Output is the N-limb result `[u64; N]`.
-#[unroll_for_loops(4)]
+/// Reduce the top N+1 limbs (or fewer for a short slice), then fold each
+/// remaining limb into the canonical residue.
+#[inline(always)]
+fn barrett_reduce_limbs<T: MontConfig<N>, const N: usize, const NPLUS1: usize>(
+    limbs: &[u64],
+) -> BigInt<N> {
+    let start = limbs.len().saturating_sub(NPLUS1);
+    let mut top = BigInt::<NPLUS1>::zero();
+    top.0[..limbs.len() - start].copy_from_slice(&limbs[start..]);
+    let mut acc = barrett_reduce_nplus1_to_n::<T, N, NPLUS1>(top);
+    for &limb in limbs[..start].iter().rev() {
+        let c = nplus1_pair_low_to_bigint((limb, acc.0));
+        acc = barrett_reduce_bounded::<T, N, NPLUS1>(c);
+    }
+    acc
+}
+
+/// Reduce an arbitrary N+1-limb integer.
 #[inline(always)]
 fn barrett_reduce_nplus1_to_n<T: MontConfig<N>, const N: usize, const NPLUS1: usize>(
     c: BigInt<NPLUS1>,
 ) -> BigInt<N> {
-    debug_assert!(NPLUS1 == N + 1, "NPLUS1 must be N + 1 for this function");
+    barrett_reduce_wide::<T, N, NPLUS1>(c, 0)
+}
+
+/// Number of multiples of D * 2^64 that `barrett_fold` can remove.
+const BARRETT_FOLD_LEN: usize = 16;
+
+/// Reduce V = acc + hi * B^(N+1), where B = 2^64 and D = 2^bit_length(p).
+/// Requires floor(V / B) < D * B, which holds for every V < p * B^2.
+///
+/// Write V = t * DB + c with c < DB. If t < 16, `barrett_fold` maps c to a
+/// value below DB that is congruent to V, and one Barrett step finishes.
+/// Otherwise reduce floor(V / B) < DB first, then the low limb plus B times
+/// that residue, which is below p * B.
+#[inline(always)]
+fn barrett_reduce_wide<T: MontConfig<N>, const N: usize, const NPLUS1: usize>(
+    acc: BigInt<NPLUS1>,
+    hi: u64,
+) -> BigInt<N> {
+    debug_assert!(NPLUS1 == N + 1);
+    let s = T::MODULUS_NUM_SPARE_BITS;
+    // The bound gives hi < 2^(64 - s), so the shift keeps every bit of t.
+    let t = if s == 0 {
+        hi
+    } else {
+        (hi << s) | (acc.0[N] >> (64 - s))
+    };
+    let c = if t == 0 {
+        // V < DB already, so the fold is not needed.
+        acc
+    } else if t < BARRETT_FOLD_LEN as u64 {
+        let mut c = acc;
+        if s != 0 {
+            c.0[N] &= u64::MAX >> s;
+        }
+        barrett_fold::<T, N, NPLUS1>(c, t as usize)
+    } else {
+        return barrett_reduce_wide_slow::<T, N, NPLUS1>(acc, hi);
+    };
+    // A single call keeps one inlined copy of the Barrett step on this path.
+    barrett_reduce_bounded::<T, N, NPLUS1>(c)
+}
+
+/// The t >= 16 case of `barrett_reduce_wide`: reduce floor(V / B) < DB, then
+/// the low limb plus B times that residue, which is below p * B.
+#[cold]
+#[inline(never)]
+fn barrett_reduce_wide_slow<T: MontConfig<N>, const N: usize, const NPLUS1: usize>(
+    acc: BigInt<NPLUS1>,
+    hi: u64,
+) -> BigInt<N> {
+    let mut high = acc;
+    high.0.copy_within(1.., 0);
+    high.0[N] = hi;
+    let r = barrett_reduce_bounded::<T, N, NPLUS1>(high);
+    barrett_reduce_bounded::<T, N, NPLUS1>(nplus1_pair_low_to_bigint((acc.0[0], r.0)))
+}
+
+/// Given c < DB and t < 16, return a value below DB congruent to c + t * DB.
+///
+/// With k = p - table[t] = t * DB mod p, the result is c - table[t] if that
+/// does not borrow (it is below c), and c + k < table[t] + k = p otherwise.
+/// In the second case the wrapped difference plus p is exactly c + k.
+#[unroll_for_loops(8)]
+#[inline(always)]
+fn barrett_fold<T: MontConfig<N>, const N: usize, const NPLUS1: usize>(
+    mut c: BigInt<NPLUS1>,
+    t: usize,
+) -> BigInt<NPLUS1> {
+    let neg = &Fp::<MontBackend<T, N>, N>::BARRETT_FOLD[t];
+    let mut borrow = 0;
+    for i in 0..N {
+        borrow = fa::sbb(&mut c.0[i], neg.0[i], borrow);
+    }
+    borrow = fa::sbb(&mut c.0[N], 0, borrow);
+    let mask = 0u64.wrapping_sub(borrow);
+    let mut carry = 0;
+    for i in 0..N {
+        carry = fa::adc(&mut c.0[i], T::MODULUS.0[i] & mask, carry);
+    }
+    c.0[N] = c.0[N].wrapping_add(carry);
+    c
+}
+
+/// Reduce c < D * B with D = 2^bit_length(p) and B = 2^64.
+/// Write c = t*D + l and DB = 2p*mu + delta. For m = floor(t*mu/B),
+/// c - 2p*m = l + t*delta/B + 2p*frac(t*mu/B) is in [0, 6p).
+/// When D + delta <= 2p, it is in [0, 4p).
+#[unroll_for_loops(4)]
+#[inline(always)]
+fn barrett_reduce_bounded<T: MontConfig<N>, const N: usize, const NPLUS1: usize>(
+    c: BigInt<NPLUS1>,
+) -> BigInt<N> {
+    debug_assert!(NPLUS1 == N + 1);
+    debug_assert!(
+        T::MODULUS_NUM_SPARE_BITS == 0 || c.0[N] >> (64 - T::MODULUS_NUM_SPARE_BITS) == 0
+    );
     // Compute tilde_c = floor(c / R') = floor(c / 2^MODULUS_BITS)
     // This involves the top two limbs of the N+1 limb number `c`.
     // Assume that `N >= 1`
@@ -1611,24 +1633,12 @@ fn barrett_reduce_nplus1_to_n<T: MontConfig<N>, const N: usize, const NPLUS1: us
     // Compute m * 2p (N+1 limbs)
     m2p.mul_u64_in_place(m);
 
-    // I really have no idea why the following sequence of operations
-    // is significantly faster than a simple BigInt sub operation.
-    // Compute r_tmp = c - m * 2p (result is ([u64; N], u64))
-    let m_times_2p = (
-        m2p.0[0..N].try_into().unwrap(), // Convert to ([u64; N], u64)
-        m2p.0[N],                        // High limb remains as u64
-    );
-    let (r_tmp, r_tmp_borrow) =
+    // Preserve the unrolled subtraction in the multiplication hot path.
+    let m_times_2p = (m2p.0[..N].try_into().unwrap(), m2p.0[N]);
+    let (r_tmp, borrow) =
         sub_bigint_plus_one_prime((c.0[0], c.0[1..N + 1].try_into().unwrap()), m_times_2p);
-    // A borrow here implies c was smaller than m*2p, which shouldn't happen with correct m.
-    debug_assert!(!r_tmp_borrow, "Borrow occurred calculating c - m*2p");
-    // Change formats again!
+    debug_assert!(!borrow, "borrow in Barrett c - m*2p");
     let r_tmp_bigint = nplus1_pair_high_to_bigint::<N, NPLUS1>(r_tmp);
-    // Alternative simple BigInt subtraction (much slower for some reason):
-    /*let (r_tmp_bigint, r_borrow) = c.const_sub_with_borrow(&m2p);
-    debug_assert!(!r_borrow, "Borrow occurred calculating c - m*2p");*/
-
-    // Use the optimized conditional subtraction to go from N+1 limbs to N limbs.
     barrett_cond_subtract::<T, N, NPLUS1>(r_tmp_bigint)
 }
 

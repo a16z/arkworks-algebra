@@ -3,6 +3,8 @@
 
 use ark_std::rand::Rng;
 
+pub mod montgomery;
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct DummyFlags;
 
