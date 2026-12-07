@@ -6,7 +6,7 @@ use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
 #[cfg(feature = "bn254")]
 use ark_test_curves::bn254::Fr;
 #[cfg(feature = "bn254")]
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::Criterion;
 
 // Hack: copy over the helper functions from the Montgomery backend to be benched
 
@@ -293,10 +293,89 @@ fn mul_small_bench(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(feature = "bn254")]
-criterion_group!(benches, mul_small_bench);
-#[cfg(feature = "bn254")]
-criterion_main!(benches);
+#[cfg(any(feature = "bn254", feature = "bls12_381_scalar_field"))]
+fn small_scalar_bench<T: ark_ff::MontConfig<4>>(c: &mut criterion::Criterion, name: &str) {
+    use ark_ff::{Fp256, MontBackend, UniformRand};
+    use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
+    use criterion::black_box;
 
-#[cfg(not(feature = "bn254"))]
+    type Fr<T> = Fp256<MontBackend<T, 4>>;
+    const SAMPLES: usize = 256;
+    let mut rng = StdRng::seed_from_u64(0);
+    let scalars: [_; SAMPLES] =
+        core::array::from_fn(|_| (Fr::<T>::rand(&mut rng), rng.gen(), rng.gen(), rng.gen()));
+    let combinations: [[_; 16]; SAMPLES] =
+        core::array::from_fn(|_| core::array::from_fn(|_| (Fr::<T>::rand(&mut rng), rng.gen())));
+    // With coefficients below 2^60 the sum stays below p * 2^64. For BN254 Fr
+    // this is below 2^318, so the base branch also returns correct results for
+    // these inputs. On BLS12-381 Fr the base branch can still return wrong
+    // results here because its final subtraction compares only the low limbs.
+    let small_combinations: [[_; 16]; SAMPLES] = core::array::from_fn(|_| {
+        core::array::from_fn(|_| (Fr::<T>::rand(&mut rng), rng.gen::<u64>() >> 4))
+    });
+    let mut group = c.benchmark_group(name);
+
+    group.bench_function("mul_u64", |bench| {
+        let mut i = 0;
+        bench.iter(|| {
+            let (a, b, _, _) = black_box(scalars[i]);
+            i = (i + 1) % SAMPLES;
+            black_box(a.mul_u64::<5>(b))
+        })
+    });
+    group.bench_function("mul_u128", |bench| {
+        let mut i = 0;
+        bench.iter(|| {
+            let (a, _, b, _) = black_box(scalars[i]);
+            i = (i + 1) % SAMPLES;
+            black_box(a.mul_u128::<5, 6>(b))
+        })
+    });
+    group.bench_function("mul_i128", |bench| {
+        let mut i = 0;
+        bench.iter(|| {
+            let (a, _, _, b) = black_box(scalars[i]);
+            i = (i + 1) % SAMPLES;
+            black_box(a.mul_i128::<5, 6>(b))
+        })
+    });
+    group.bench_function("linear_combination_u64 (16 terms)", |bench| {
+        let mut i = 0;
+        bench.iter(|| {
+            let pairs = black_box(&combinations[i]);
+            i = (i + 1) % SAMPLES;
+            black_box(Fr::<T>::linear_combination_u64::<5>(pairs))
+        })
+    });
+    group.bench_function(
+        "linear_combination_u64 (16 terms, coefficients < 2^60)",
+        |bench| {
+            let mut i = 0;
+            bench.iter(|| {
+                let pairs = black_box(&small_combinations[i]);
+                i = (i + 1) % SAMPLES;
+                black_box(Fr::<T>::linear_combination_u64::<5>(pairs))
+            })
+        },
+    );
+    group.finish();
+}
+
+#[cfg(any(feature = "bn254", feature = "bls12_381_scalar_field"))]
+fn benches(c: &mut criterion::Criterion) {
+    #[cfg(feature = "bn254")]
+    {
+        mul_small_bench(c);
+        small_scalar_bench::<ark_test_curves::bn254::FrConfig>(c, "small_scalars/BN254 Fr");
+    }
+    #[cfg(feature = "bls12_381_scalar_field")]
+    small_scalar_bench::<ark_test_curves::bls12_381::FrConfig>(c, "small_scalars/BLS12-381 Fr");
+}
+
+#[cfg(any(feature = "bn254", feature = "bls12_381_scalar_field"))]
+criterion::criterion_main!(small_scalars);
+#[cfg(any(feature = "bn254", feature = "bls12_381_scalar_field"))]
+criterion::criterion_group!(small_scalars, benches);
+
+#[cfg(not(any(feature = "bn254", feature = "bls12_381_scalar_field")))]
 fn main() {}

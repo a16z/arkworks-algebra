@@ -64,26 +64,31 @@ harness = false
 name = "bls12_381"
 path = "benches/bls12_381.rs"
 harness = false
+required-features = ["bls12_381_curve"]
 
 [[bench]]
 name = "ed_on_bls12_381"
 path = "benches/ed_on_bls12_381.rs"
 harness = false
+required-features = ["ed_on_bls12_381"]
 
 [[bench]]
 name = "bn384_small_two_adicity"
 path = "benches/bn384_small_two_adicity.rs"
 harness = false
+required-features = ["bn384_small_two_adicity_curve"]
 
 [[bench]]
 name = "mnt4_753"
 path = "benches/mnt4_753.rs"
 harness = false
+required-features = ["mnt4_753_curve"]
 
 [[bench]]
 name = "mnt6_753"
 path = "benches/mnt6_753.rs"
 harness = false
+required-features = ["mnt6_753"]
 
 [[bench]]
 name = "small_mul"
@@ -94,6 +99,7 @@ harness = false
 name = "bn254"
 path = "benches/bn254.rs"
 harness = false
+required-features = ["bn254"]
 
 [[bench]]
 name = "bigint"

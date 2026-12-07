@@ -14,6 +14,9 @@
 
 ### Bugfixes
 
+- (`ark-ff`) Fixed the Barrett-based small-scalar routines on `Fp<MontBackend<_, N>, N>` (`mul_u64`, `mul_i64`, `mul_u128`, `mul_u128_aux`, `mul_i128`, `linear_combination_u64`, `linear_combination_i64`, `from_barrett_reduce`, `from_unchecked_nplus1`, `from_unchecked_nplus2`) and wide Montgomery reduction (`from_montgomery_reduce`, `montgomery_reduce_2n`). They now return the canonical residue for every input and every modulus with 0 or more spare bits. Before, results were wrong for moduli with one spare bit (BLS12-381 Fr, Pallas, Vesta), for moduli whose Barrett remainder can reach 4p (BLS12-381 Fq, BLS12-377, secp256r1, Curve25519 Fr), for linear combinations whose sum reaches 2^64 times the next power of two above p (BN254 included), and for `montgomery_reduce_2n` inputs of at least p * 2^(64N).
+- (`ark-ff`) `MontConfig::mul_assign`'s default (used by hand-written configs, not by `#[derive(MontConfig)]`) now applies the final carry for moduli without a spare bit, and `mul_by_hi_2limbs` uses the general multiplication when the no-carry optimization does not apply.
+
 ## v0.5.0
 
 - [\#772](https://github.com/arkworks-rs/algebra/pull/772) (`ark-ff`) Implementation of `mul` method for `BigInteger`.
