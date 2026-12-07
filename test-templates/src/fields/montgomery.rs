@@ -54,7 +54,8 @@ fn combinations<T: MontConfig<N>, const N: usize, const NP1: usize>(
     );
 }
 
-/// `S` is the expected spare-bit count. `LO` is N - 1 and `WIDE` is 2N + 2.
+/// `S` is the expected spare-bit count. `LO` is N - 1, `TWONP1` is 2N + 1 and
+/// `WIDE` is 2N + 2.
 pub fn differential<
     T: MontConfig<N>,
     const N: usize,
@@ -63,6 +64,7 @@ pub fn differential<
     const NP1: usize,
     const NP2: usize,
     const TWON: usize,
+    const TWONP1: usize,
     const WIDE: usize,
 >() {
     assert_eq!(T::MODULUS_NUM_SPARE_BITS, S);
@@ -86,6 +88,25 @@ pub fn differential<
         assert_eq!(
             Fr::<T, N>::from_unchecked_nplus2::<NP1, NP2>(x6).0,
             limbs(&(&x % &p))
+        );
+
+        // Barrett accepts inputs as narrow as N limbs, and 2N + 1 limbs is the
+        // narrowest Montgomery input with a high tail above 2N limbs.
+        let xn = BigInt::<N>(core::array::from_fn(|i| xw.0[i]));
+        let x: BigUint = xn.into();
+        assert_eq!(
+            Fr::<T, N>::from_barrett_reduce::<N, NP1>(xn).0,
+            limbs(&(&x % &p))
+        );
+        let x2n1 = BigInt::<TWONP1>(core::array::from_fn(|i| xw.0[i]));
+        let x: BigUint = x2n1.into();
+        assert_eq!(
+            Fr::<T, N>::from_barrett_reduce::<TWONP1, NP1>(x2n1).0,
+            limbs(&(&x % &p))
+        );
+        assert_eq!(
+            Fr::<T, N>::from_montgomery_reduce::<TWONP1, NP1>(x2n1).0,
+            limbs(&((&x * &r_inv) % &p)),
         );
 
         let x: BigUint = xw.into();

@@ -104,10 +104,10 @@ impl MontConfig<4> for ManualSecp256k1Fq {
 
 #[test]
 fn zero_spare_bits() {
-    differential::<secp256k1::FqConfig, 4, 0, 3, 5, 6, 8, 10>();
-    differential::<Secp256k1Fr, 4, 0, 3, 5, 6, 8, 10>();
-    differential::<Secp256r1Fq, 4, 0, 3, 5, 6, 8, 10>();
-    differential::<Secp256r1Fr, 4, 0, 3, 5, 6, 8, 10>();
+    differential::<secp256k1::FqConfig, 4, 0, 3, 5, 6, 8, 9, 10>();
+    differential::<Secp256k1Fr, 4, 0, 3, 5, 6, 8, 9, 10>();
+    differential::<Secp256r1Fq, 4, 0, 3, 5, 6, 8, 9, 10>();
+    differential::<Secp256r1Fr, 4, 0, 3, 5, 6, 8, 9, 10>();
 }
 
 #[test]
@@ -116,27 +116,27 @@ fn zero_spare_bits_default_methods() {
         ManualSecp256k1Fq::MODULUS,
         <secp256k1::FqConfig as MontConfig<4>>::MODULUS
     );
-    differential::<ManualSecp256k1Fq, 4, 0, 3, 5, 6, 8, 10>();
+    differential::<ManualSecp256k1Fq, 4, 0, 3, 5, 6, 8, 9, 10>();
 }
 
 #[test]
 fn one_spare_bit() {
-    differential::<PallasFq, 4, 1, 3, 5, 6, 8, 10>();
-    differential::<PallasFr, 4, 1, 3, 5, 6, 8, 10>();
-    differential::<Curve25519Fq, 4, 1, 3, 5, 6, 8, 10>();
+    differential::<PallasFq, 4, 1, 3, 5, 6, 8, 9, 10>();
+    differential::<PallasFr, 4, 1, 3, 5, 6, 8, 9, 10>();
+    differential::<Curve25519Fq, 4, 1, 3, 5, 6, 8, 9, 10>();
 }
 
 #[test]
 fn two_spare_bits() {
-    differential::<TwoSpareBits, 4, 2, 3, 5, 6, 8, 10>();
+    differential::<TwoSpareBits, 4, 2, 3, 5, 6, 8, 9, 10>();
 }
 
 #[test]
 fn several_spare_bits() {
-    differential::<Curve25519Fr, 4, 3, 3, 5, 6, 8, 10>();
-    differential::<Bls12_377Fr, 4, 3, 3, 5, 6, 8, 10>();
-    differential::<Bls12_381Fq, 6, 3, 5, 7, 8, 12, 14>();
-    differential::<Bls12_377Fq, 6, 7, 5, 7, 8, 12, 14>();
+    differential::<Curve25519Fr, 4, 3, 3, 5, 6, 8, 9, 10>();
+    differential::<Bls12_377Fr, 4, 3, 3, 5, 6, 8, 9, 10>();
+    differential::<Bls12_381Fq, 6, 3, 5, 7, 8, 12, 13, 14>();
+    differential::<Bls12_377Fq, 6, 7, 5, 7, 8, 12, 13, 14>();
 }
 
 #[test]

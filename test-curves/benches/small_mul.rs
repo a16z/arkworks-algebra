@@ -306,8 +306,10 @@ fn small_scalar_bench<T: ark_ff::MontConfig<4>>(c: &mut criterion::Criterion, na
         core::array::from_fn(|_| (Fr::<T>::rand(&mut rng), rng.gen(), rng.gen(), rng.gen()));
     let combinations: [[_; 16]; SAMPLES] =
         core::array::from_fn(|_| core::array::from_fn(|_| (Fr::<T>::rand(&mut rng), rng.gen())));
-    // With coefficients below 2^60 the sum stays below p * 2^64, so the base
-    // branch also returns correct results for these inputs.
+    // With coefficients below 2^60 the sum stays below p * 2^64. For BN254 Fr
+    // this is below 2^318, so the base branch also returns correct results for
+    // these inputs. On BLS12-381 Fr the base branch can still return wrong
+    // results here because its final subtraction compares only the low limbs.
     let small_combinations: [[_; 16]; SAMPLES] = core::array::from_fn(|_| {
         core::array::from_fn(|_| (Fr::<T>::rand(&mut rng), rng.gen::<u64>() >> 4))
     });

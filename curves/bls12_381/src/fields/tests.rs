@@ -1810,7 +1810,7 @@ fn test_fq12_mul_by_014() {
 
 #[test]
 fn fr_small_scalar_and_wide_reduction() {
-    fields::montgomery::differential::<crate::FrConfig, 4, 1, 3, 5, 6, 8, 10>();
+    fields::montgomery::differential::<crate::FrConfig, 4, 1, 3, 5, 6, 8, 9, 10>();
 }
 
 // The Fq differential test is in ark-test-curves: `MontConfig::from_u64`

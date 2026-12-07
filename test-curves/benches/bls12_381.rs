@@ -1,12 +1,8 @@
-// The benched curve is behind the `bls12_381_curve` feature.
-#[cfg(feature = "bls12_381_curve")]
 use ark_algebra_bench_templates::{bench, criterion_main, field_common, paste, prime_field, sqrt};
-#[cfg(feature = "bls12_381_curve")]
 use ark_test_curves::bls12_381::{
     fq::Fq, fq2::Fq2, fr::Fr, Bls12_381, Fq12, G1Projective as G1, G2Projective as G2,
 };
 
-#[cfg(feature = "bls12_381_curve")]
 bench!(
     Name = "Bls12_381",
     Pairing = Bls12_381,
@@ -17,6 +13,3 @@ bench!(
     G2BaseField = Fq2,
     TargetField = Fq12,
 );
-
-#[cfg(not(feature = "bls12_381_curve"))]
-fn main() {}
